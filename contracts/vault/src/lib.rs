@@ -7,7 +7,9 @@
 //! `ADMIN_PROPOSAL_TTL_SECS`) so a stale proposal can never be accepted
 //! months later, and the current admin can explicitly cancel one.
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, Symbol};
+use soroban_sdk::{
+    contract, contractevent, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, Symbol,
+};
 
 const STORAGE_KEY_ADMIN: Symbol = symbol_short!("admin");
 const STORAGE_KEY_TOKEN: Symbol = symbol_short!("token");
@@ -21,11 +23,6 @@ const STORAGE_KEY_MARKETS: Symbol = symbol_short!("markets");
 /// How long a pending admin proposal stays acceptable. After this window the
 /// proposal is dead and `accept_admin` rejects it.
 const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
-
-const EVENT_ADMIN_PROPOSED: Symbol = symbol_short!("admin_prop");
-const EVENT_ADMIN_ACCEPTED: Symbol = symbol_short!("admin_acc");
-const EVENT_ADMIN_PROPOSAL_CANCELLED: Symbol = symbol_short!("admin_canc");
-const EVENT_ADMIN_PROPOSAL_EXPIRED: Symbol = symbol_short!("admin_exp");
 
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +40,34 @@ pub enum Error {
 pub struct PendingAdmin {
     pub proposed: Address,
     pub expires_at: u64,
+}
+
+#[contractevent]
+pub struct AdminProposed {
+    #[topic]
+    pub current_admin: Address,
+    pub new_admin: Address,
+    pub expires_at: u64,
+}
+
+#[contractevent(data_format = "single-value")]
+pub struct AdminProposalCancelled {
+    #[topic]
+    pub current_admin: Address,
+    pub proposed: Address,
+}
+
+#[contractevent(data_format = "single-value")]
+pub struct AdminProposalExpired {
+    #[topic]
+    pub new_admin: Address,
+    pub expires_at: u64,
+}
+
+#[contractevent]
+pub struct AdminAccepted {
+    #[topic]
+    pub new_admin: Address,
 }
 
 #[contract]
@@ -118,10 +143,7 @@ impl Vault {
             &STORAGE_KEY_PENDING_ADMIN,
             &PendingAdmin { proposed: new_admin.clone(), expires_at },
         );
-        env.events().publish(
-            (EVENT_ADMIN_PROPOSED, current_admin),
-            (new_admin, expires_at),
-        );
+        AdminProposed { current_admin, new_admin, expires_at }.publish(&env);
         Ok(())
     }
 
@@ -137,10 +159,7 @@ impl Vault {
             .get(&STORAGE_KEY_PENDING_ADMIN)
             .ok_or(Error::NoPendingAdmin)?;
         env.storage().instance().remove(&STORAGE_KEY_PENDING_ADMIN);
-        env.events().publish(
-            (EVENT_ADMIN_PROPOSAL_CANCELLED, current_admin),
-            pending.proposed,
-        );
+        AdminProposalCancelled { current_admin, proposed: pending.proposed }.publish(&env);
         Ok(())
     }
 
@@ -156,15 +175,12 @@ impl Vault {
         new_admin.require_auth();
         if env.ledger().timestamp() > pending.expires_at {
             env.storage().instance().remove(&STORAGE_KEY_PENDING_ADMIN);
-            env.events().publish(
-                (EVENT_ADMIN_PROPOSAL_EXPIRED, new_admin),
-                pending.expires_at,
-            );
+            AdminProposalExpired { new_admin, expires_at: pending.expires_at }.publish(&env);
             return Err(Error::ProposalExpired);
         }
         env.storage().instance().remove(&STORAGE_KEY_PENDING_ADMIN);
         env.storage().instance().set(&STORAGE_KEY_ADMIN, &new_admin);
-        env.events().publish((EVENT_ADMIN_ACCEPTED, new_admin), ());
+        AdminAccepted { new_admin }.publish(&env);
         Ok(())
     }
 }
