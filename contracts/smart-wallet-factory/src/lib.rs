@@ -122,6 +122,26 @@ fn starts_with(bytes: &Bytes, prefix: &[u8]) -> bool {
 /// factory ever deploys, and `__check_auth` compares it byte-for-byte
 /// against `client_data_json.origin` — so a wrong one bricks every wallet
 /// permanently.
+/// `sha256(rpId)` for `origin`, where the WebAuthn rpId is the origin's host
+/// (scheme and port removed). `validate_origin` has already guaranteed the
+/// shape, so the scheme is either `https://` or `http://`.
+fn rp_id_hash(env: &Env, origin: &Bytes) -> BytesN<32> {
+    let scheme_len: u32 = if starts_with(origin, HTTPS_PREFIX) {
+        HTTPS_PREFIX.len() as u32
+    } else {
+        b"http://".len() as u32
+    };
+    let mut host_end = origin.len();
+    for i in scheme_len..origin.len() {
+        if origin.get(i) == Some(b':') {
+            host_end = i;
+            break;
+        }
+    }
+    let host = origin.slice(scheme_len..host_end);
+    BytesN::from_array(env, &env.crypto().sha256(&host).to_array())
+}
+
 fn validate_origin(origin: &Bytes) -> Result<(), Error> {
     let len = origin.len();
     let host_start = if starts_with(origin, HTTPS_PREFIX) {
@@ -232,7 +252,12 @@ impl SmartWalletFactory {
         let _: () = env.invoke_contract(
             &address,
             &symbol_short!("init"),
-            vec![&env, public_key.to_val(), origin.to_val()],
+            vec![
+                &env,
+                public_key.to_val(),
+                origin.clone().to_val(),
+                rp_id_hash(&env, &origin).to_val(),
+            ],
         );
         touch(&env);
         // On-chain index of deployed wallets: topic (deploy, wallet address),
