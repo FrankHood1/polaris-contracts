@@ -29,10 +29,30 @@ test: build-wasm
 hashes: build-wasm
     shasum -a 256 target/{{target}}/release/*.wasm
 
+# Format the whole workspace.
+fmt:
+    cargo fmt --all
+
+# Check formatting without modifying files.
+fmt-check:
+    cargo fmt --all -- --check
+
+# Run clippy across the workspace, denying warnings (builds wasm first).
+lint: build-wasm
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Build the fuzz targets with nightly cargo-fuzz.
+fuzz-build:
+    cd fuzz && cargo +nightly fuzz build
+
+# Audit dependencies for known vulnerabilities.
+audit:
+    cargo audit
+
 # Verify deployed contracts' on-chain wasm hashes against release hashes.
 # Usage: just verify-deployment <network>
 verify-deployment network:
     scripts/verify-deployment.sh {{network}}
 
 # Everything CI runs.
-ci: test build-wasm-logs hashes
+ci: fmt-check test build-wasm-logs hashes
