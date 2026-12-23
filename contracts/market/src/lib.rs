@@ -118,6 +118,9 @@ const PRICE_FRESHNESS_WINDOW_SECS: u64 = 300;
 /// their sum representable with room to spare.
 const MAX_EXPIRY: u64 = u64::MAX / 2;
 const MAX_GRACE_PERIOD: u64 = u64::MAX / 2;
+/// How long a pending admin proposal stays acceptable. Mirrors
+/// `polaris-vault`'s `ADMIN_PROPOSAL_TTL_SECS` (#153).
+const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// Instance/persistent storage TTL bump (ledgers), applied on every write.
 const BUMP_TO: u32 = 535_680; // ~31 days at 5s/ledger
 const BUMP_THRESHOLD: u32 = 500_000;
@@ -242,6 +245,20 @@ pub enum Error {
     ReflectorPriceFutureDated = 40,
     /// RedStone leg's equivalent of `ReflectorPriceFutureDated`.
     RedstonePriceFutureDated = 41,
+    /// `accept_admin` after the proposal's `ADMIN_PROPOSAL_TTL_SECS` window
+    /// has closed. The proposer must call `propose_admin` again.
+    ProposalExpired = 42,
+    /// `set_fee_curve` would have raised either bound of the fee curve. The
+    /// curve can only be lowered after trading has started (#42).
+    FeeIncreaseNotAllowed = 43,
+}
+
+/// A pending admin rotation. Stored under `DataKey::PendingAdminProposal`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct PendingAdmin {
+    pub proposed: Address,
+    pub expires_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -419,11 +436,16 @@ pub enum DataKey {
     /// additive for old and new instances alike. See #4's identical
     /// reasoning for `vault`'s `PendingAdmin` key.
     Paused,
-    /// Set only between a `propose_admin` and the matching `accept_admin` —
-    /// absent the rest of the time. Own key, not a `Market` field, for the
-    /// same additive-only reason as `Paused` above; mirrors `polaris-vault`'s
-    /// `PendingAdmin` (#4, ported here by #86).
-    PendingAdmin,
+    /// Set only between a `propose_admin` and the matching `accept_admin` (or
+    /// `cancel_admin_proposal`) — absent the rest of the time. Own key, not a
+    /// `Market` field, for the same additive-only reason as `Paused` above;
+    /// mirrors `polaris-vault`'s `PendingAdmin` (#4, ported here by #86).
+    ///
+    /// Deliberately a new key rather than the old bare-`Address` `PendingAdmin`
+    /// key: reading a stored `Address` back as `PendingAdmin` struct would
+    /// trap. An old instance's pending `Address` is therefore orphaned on
+    /// upgrade, which fails safe — the admin just proposes again.
+    PendingAdminProposal,
 }
 
 fn touch(env: &Env) {
@@ -904,9 +926,30 @@ impl PolarisMarket {
     /// harmless and reversible (just propose again).
     pub fn propose_admin(env: Env, current_admin: Address, proposed: Address) -> Result<(), Error> {
         require_admin(&env, &current_admin)?;
-        env.storage().instance().set(&DataKey::PendingAdmin, &proposed);
+        let expires_at = env.ledger().timestamp() + ADMIN_PROPOSAL_TTL_SECS;
+        env.storage().instance().set(
+            &DataKey::PendingAdminProposal,
+            &PendingAdmin { proposed: proposed.clone(), expires_at },
+        );
         touch(&env);
-        env.events().publish((symbol_short!("propose"),), proposed.clone());
+        env.events().publish(
+            (symbol_short!("propose"), current_admin),
+            (proposed, expires_at),
+        );
+        Ok(())
+    }
+
+    /// Withdraw a pending proposal before it is accepted. Admin-only.
+    pub fn cancel_admin_proposal(env: Env, current_admin: Address) -> Result<(), Error> {
+        require_admin(&env, &current_admin)?;
+        let pending: PendingAdmin = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdminProposal)
+            .ok_or(Error::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdminProposal);
+        touch(&env);
+        env.events().publish((symbol_short!("prop_canc"), current_admin), pending.proposed);
         Ok(())
     }
 
@@ -916,30 +959,68 @@ impl PolarisMarket {
     /// proves the new key is live, held, and able to sign before it becomes
     /// the only key that can pause/unpause.
     pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
-        let pending: Address = env
+        let pending: PendingAdmin = env
             .storage()
             .instance()
-            .get(&DataKey::PendingAdmin)
+            .get(&DataKey::PendingAdminProposal)
             .ok_or(Error::NoPendingAdmin)?;
-        if pending != new_admin {
+        if pending.proposed != new_admin {
             return Err(Error::Unauthorized);
         }
         new_admin.require_auth();
+        // An `Err` return reverts this invocation's writes, so the stale
+        // proposal stays in storage. It is inert, and `propose_admin` overwrites it.
+        if env.ledger().timestamp() > pending.expires_at {
+            return Err(Error::ProposalExpired);
+        }
         let mut m = load_market(&env)?;
         m.admin = new_admin.clone();
         save_market(&env, &m);
-        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage().instance().remove(&DataKey::PendingAdminProposal);
         touch(&env);
         env.events().publish((symbol_short!("newadmin"),), new_admin);
         Ok(())
     }
 
     pub fn get_pending_admin(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::PendingAdmin)
+        env.storage()
+            .instance()
+            .get::<_, PendingAdmin>(&DataKey::PendingAdminProposal)
+            .map(|p| p.proposed)
     }
 
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         Ok(load_market(&env)?.admin)
+    }
+
+    /// Admin-gated, **decrease-only** fee-curve adjustment (#42). Either bound
+    /// may be lowered, never raised. With `r = initial_liquidity / total_supply`
+    /// in `(0, 1]` the fee is `min + floor((base - min) * r)`, which is
+    /// non-decreasing in both bounds even with floor rounding. So lowering both
+    /// can never charge any trade more than the old curve did at the same
+    /// `total_supply`. Raising a bound could add a house edge after people had
+    /// already traded. Emits `fee_set` with `(old_base, old_min, new_base, new_min)`.
+    /// `Open` only: once the market has resolved or been cancelled there is
+    /// no curve left to adjust.
+    pub fn set_fee_curve(env: Env, base_fee_bps: u32, min_fee_bps: u32) -> Result<(), Error> {
+        let mut m = load_market(&env)?;
+        require_admin(&env, &m.admin)?;
+        if m.status != MarketStatus::Open {
+            return Err(Error::MarketSettledOrCancelled);
+        }
+        if min_fee_bps > base_fee_bps {
+            return Err(Error::InvalidFeeBps);
+        }
+        if base_fee_bps > m.base_fee_bps || min_fee_bps > m.min_fee_bps {
+            return Err(Error::FeeIncreaseNotAllowed);
+        }
+        let (old_base, old_min) = (m.base_fee_bps, m.min_fee_bps);
+        m.base_fee_bps = base_fee_bps;
+        m.min_fee_bps = min_fee_bps;
+        save_market(&env, &m);
+        env.events()
+            .publish((symbol_short!("fee_set"),), (old_base, old_min, base_fee_bps, min_fee_bps));
+        Ok(())
     }
 
     /// Lock `amount` collateral, mint `amount` YES + `amount` NO to `user`.

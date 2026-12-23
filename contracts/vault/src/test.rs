@@ -2,6 +2,7 @@
 extern crate std;
 
 use super::*;
+use polaris_ctf_math::BUMP_TO;
 use polaris_mock_lazer::{MockLazer, TESTNET_NETWORK_ID};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger},
